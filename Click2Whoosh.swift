@@ -1,64 +1,52 @@
-// Click2Whoosh: Zwift Click V2 (right puck only) -> MyWhoosh keyboard shortcuts.
-// Protocol from BikeControl (zwift_ride.dart, zwift_clickv2_right_side.dart, constants.dart).
-import ApplicationServices
+// Click2Whoosh: Zwift Click V2 (right puck only) -> MyWhoosh, as an OpenBikeControl device.
+// Zwift side from BikeControl (zwift_ride.dart, zwift_clickv2_right_side.dart, constants.dart).
+// MyWhoosh side: OpenBikeControl mDNS/TCP protocol (MIT), github.com/OpenBikeControl/openbikecontrol-protocol.
 import CoreBluetooth
+import Network
 import SwiftUI
 
-// MARK: - MyWhoosh commands (keys from BikeControl's my_whoosh.dart)
+// MARK: - MyWhoosh actions (OpenBikeControl button IDs MyWhoosh supports, per BikeControl's my_whoosh.dart)
 
 enum Command: String, CaseIterable, Identifiable {
-    case none, shiftUp, shiftDown, steerLeft, steerRight, toggleUI
-    case peace, wave, fistBump, dab, elbowFlick, toast, thumbsUp
-    case up, down, left, right, enter, escape
+    case none, shiftUp, shiftDown, up, down, left, right, select, back, menu, home, steerLeft, steerRight, camera
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
         case .none: "Nothing"
-        case .shiftUp: "Shift up (K)"
-        case .shiftDown: "Shift down (I)"
-        case .steerLeft: "Steer left (A, hold)"
-        case .steerRight: "Steer right (D, hold)"
-        case .toggleUI: "Toggle UI (H)"
-        case .peace: "Emote: Peace (1)"
-        case .wave: "Emote: Wave (2)"
-        case .fistBump: "Emote: Fist bump (3)"
-        case .dab: "Emote: Dab (4)"
-        case .elbowFlick: "Emote: Elbow flick (5)"
-        case .toast: "Emote: Toast (6)"
-        case .thumbsUp: "Emote: Thumbs up (7)"
-        case .up: "Arrow up"
-        case .down: "Arrow down"
-        case .left: "Arrow left"
-        case .right: "Arrow right"
-        case .enter: "Return"
-        case .escape: "Escape"
+        case .shiftUp: "Shift up"
+        case .shiftDown: "Shift down"
+        case .up: "Up"
+        case .down: "Down"
+        case .left: "Left / look left"
+        case .right: "Right / look right"
+        case .select: "Select / confirm"
+        case .back: "Back / cancel"
+        case .menu: "Menu"
+        case .home: "Home"
+        case .steerLeft: "Steer left (hold)"
+        case .steerRight: "Steer right (hold)"
+        case .camera: "Camera view"
         }
     }
 
-    /// macOS virtual key code.
-    var key: CGKeyCode? {
+    var buttonID: UInt8? {
         switch self {
         case .none: nil
-        case .shiftUp: 40      // K
-        case .shiftDown: 34    // I
-        case .steerLeft: 0     // A
-        case .steerRight: 2    // D
-        case .toggleUI: 4      // H
-        case .peace: 18
-        case .wave: 19
-        case .fistBump: 20
-        case .dab: 21
-        case .elbowFlick: 23
-        case .toast: 22
-        case .thumbsUp: 26
-        case .up: 126
-        case .down: 125
-        case .left: 123
-        case .right: 124
-        case .enter: 36
-        case .escape: 53
+        case .shiftUp: 0x01
+        case .shiftDown: 0x02
+        case .up: 0x10
+        case .down: 0x11
+        case .left: 0x12
+        case .right: 0x13
+        case .select: 0x14
+        case .back: 0x15
+        case .menu: 0x16
+        case .home: 0x17
+        case .steerLeft: 0x18
+        case .steerRight: 0x19
+        case .camera: 0x40
         }
     }
 }
@@ -81,13 +69,14 @@ enum PuckButton: String, CaseIterable, Identifiable {
         }
     }
 
-    /// BikeControl's right-side-only layout: + shifts up, B shifts down.
+    /// BikeControl's right-side-only layout (+ up, B down); A and Y keep their Zwift roles.
     var defaultCommand: Command {
         switch self {
         case .plus: .shiftUp
         case .b: .shiftDown
-        case .y: .toggleUI
-        case .a, .z: .none
+        case .a: .select
+        case .y: .menu
+        case .z: .none
         }
     }
 
@@ -95,6 +84,75 @@ enum PuckButton: String, CaseIterable, Identifiable {
 
     var command: Command {
         UserDefaults.standard.string(forKey: defaultsKey).flatMap(Command.init) ?? defaultCommand
+    }
+}
+
+// MARK: - OpenBikeControl server (what MyWhoosh connects to)
+
+final class OBCServer: ObservableObject {
+    /// App id from MyWhoosh's App Information message (0x04), nil until it connects.
+    @Published var appName: String?
+
+    private var listener: NWListener?
+    private var clients: [NWConnection] = []
+
+    init() { start(port: 36867) } // BikeControl's port; falls back to any free port
+
+    private func start(port: NWEndpoint.Port) {
+        guard let listener = try? NWListener(using: .tcp, on: port) else {
+            if port != .any { start(port: .any) }
+            return
+        }
+        let txt = NWTXTRecord([
+            "version": "1", "id": "click2whoosh", "name": "Click2Whoosh",
+            "service-uuids": "d273f680-d548-419d-b9d1-fa0472345229",
+            "manufacturer": "Click2Whoosh", "model": "Zwift Click V2 bridge",
+        ])
+        listener.service = NWListener.Service(name: "Click2Whoosh", type: "_openbikecontrol._tcp", txtRecord: txt)
+        listener.stateUpdateHandler = { [weak self] state in
+            // Port taken (e.g. BikeControl running): retry on any port; mDNS advertises the real one.
+            if case .failed = state, port != .any { listener.cancel(); self?.start(port: .any) }
+        }
+        listener.newConnectionHandler = { [weak self] in self?.accept($0) }
+        listener.start(queue: .main)
+        self.listener = listener
+    }
+
+    private func accept(_ c: NWConnection) {
+        clients.append(c)
+        c.stateUpdateHandler = { [weak self, weak c] state in
+            switch state {
+            case .ready: c?.send(content: Data([0x02, 0xFF, 0x01]), completion: .idempotent) // status: no battery, ready
+            case .failed, .cancelled: self?.drop(c)
+            default: break
+            }
+        }
+        receive(c)
+        c.start(queue: .main)
+    }
+
+    private func drop(_ c: NWConnection?) {
+        clients.removeAll { $0 === c }
+        if clients.isEmpty { appName = nil }
+    }
+
+    private func receive(_ c: NWConnection) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 512) { [weak self] data, _, done, error in
+            if let d = data.map(Array.init), d.first == 0x04 { self?.appName = Self.appID(d) }
+            if done || error != nil { c.cancel() } else { self?.receive(c) }
+        }
+    }
+
+    /// [0x04, version, idLen, id...]
+    static func appID(_ d: [UInt8]) -> String {
+        guard d.count >= 3, d.count >= 3 + Int(d[2]) else { return "app" }
+        return String(decoding: d[3 ..< 3 + Int(d[2])], as: UTF8.self)
+    }
+
+    /// Button state message: [0x01, id, 1 pressed / 0 released].
+    func send(_ id: UInt8, pressed: Bool) {
+        let msg = Data([0x01, id, pressed ? 0x01 : 0x00])
+        clients.forEach { $0.send(content: msg, completion: .idempotent) }
     }
 }
 
@@ -115,8 +173,8 @@ enum BridgeState: Equatable {
         switch self {
         case .bluetoothOff: "Bluetooth is off or not allowed"
         case .searching: "Looking for Zwift Click V2…"
-        case .connecting: "Connecting…"
-        case .active: "Bridge active"
+        case .connecting: "Connecting to Zwift Click V2…"
+        case .active: "Zwift Click V2 connected"
         }
     }
 }
@@ -124,12 +182,12 @@ enum BridgeState: Equatable {
 final class Bridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     @Published var state: BridgeState = .bluetoothOff
     @Published var lastPress = ""
-    @Published var accessibilityOK = AXIsProcessTrusted()
+    let server = OBCServer()
 
     private var central: CBCentralManager!
     private var puck: CBPeripheral?
-    /// Key held for each pressed button, so a mapping change mid-press can't leave a key stuck.
-    private var held: [PuckButton: CGKeyCode] = [:]
+    /// Button ID held for each pressed button, so a mapping change mid-press can't leave it stuck.
+    private var held: [PuckButton: UInt8] = [:]
 
     override init() {
         super.init()
@@ -137,26 +195,10 @@ final class Bridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.releaseAll() }
-        // Accessibility can be granted while we run; poll so the window updates.
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            let ok = AXIsProcessTrusted()
-            if self?.accessibilityOK != ok { self?.accessibilityOK = ok }
-        }
-    }
-
-    func requestAccessibility() {
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        accessibilityOK = AXIsProcessTrustedWithOptions(opts)
-    }
-
-    // MARK: keys
-
-    private func post(_ key: CGKeyCode, down: Bool) {
-        CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)?.post(tap: .cghidEventTap)
     }
 
     private func releaseAll() {
-        held.values.forEach { post($0, down: false) }
+        held.values.forEach { server.send($0, pressed: false) }
         held.removeAll()
     }
 
@@ -165,9 +207,9 @@ final class Bridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             let pressed = map & button.bit == 0
             if pressed, held[button] == nil {
                 lastPress = "\(button.label) → \(button.command.label)"
-                if let key = button.command.key { held[button] = key; post(key, down: true) }
-            } else if !pressed, let key = held.removeValue(forKey: button) {
-                post(key, down: false)
+                if let id = button.command.buttonID { held[button] = id; server.send(id, pressed: true) }
+            } else if !pressed, let id = held.removeValue(forKey: button) {
+                server.send(id, pressed: false)
             }
         }
     }
@@ -256,6 +298,10 @@ final class Bridge: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
 
 // MARK: - UI
 
+func appText(_ name: String?) -> String {
+    name.map { "MyWhoosh connected (\($0))" } ?? "Waiting for MyWhoosh…"
+}
+
 struct MappingRow: View {
     let button: PuckButton
     @AppStorage private var command: Command
@@ -272,35 +318,48 @@ struct MappingRow: View {
     }
 }
 
+struct StatusLine: View {
+    let text: String
+    let ok: Bool
+
+    var body: some View {
+        Label(text, systemImage: ok ? "checkmark.circle.fill" : "circle.dashed")
+            .foregroundStyle(ok ? .green : .secondary)
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var bridge: Bridge
+    @EnvironmentObject var server: OBCServer
 
     var body: some View {
         Form {
             Section {
-                Label(bridge.state.text, systemImage: bridge.state == .active ? "checkmark.circle.fill" : "circle.dashed")
-                    .foregroundStyle(bridge.state == .active ? .green : .secondary)
+                StatusLine(text: bridge.state.text, ok: bridge.state == .active)
+                StatusLine(text: appText(server.appName), ok: server.appName != nil)
                 if !bridge.lastPress.isEmpty {
                     Text("Last press: \(bridge.lastPress)").font(.caption).foregroundStyle(.secondary)
-                }
-                if !bridge.accessibilityOK {
-                    HStack {
-                        Text("Allow Accessibility so keys reach MyWhoosh.")
-                        Spacer()
-                        Button("Open settings") { bridge.requestAccessibility() }
-                    }
                 }
             }
             Section("Right puck → MyWhoosh") {
                 ForEach(PuckButton.allCases) { MappingRow(button: $0) }
             }
-            Text("Keys go to the frontmost app: keep MyWhoosh in front.")
+            Text("In MyWhoosh, connect the \"Click2Whoosh\" OpenBikeControl controller. Quit BikeControl first.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
         .frame(width: 380)
         .fixedSize()
     }
+}
+
+/// SwiftUI ignores font size in a MenuBarExtra label, so size the symbol here.
+func menuBarIcon(active: Bool) -> NSImage {
+    let name = active ? "bicycle.circle.fill" : "bicycle.circle"
+    let image = NSImage(systemSymbolName: name, accessibilityDescription: "Click2Whoosh")!
+        .withSymbolConfiguration(.init(pointSize: 17, weight: .regular))!
+    image.isTemplate = true // follow the menu bar's light/dark colour
+    return image
 }
 
 @main
@@ -310,17 +369,37 @@ struct Click2WhooshApp: App {
 
     var body: some Scene {
         Window("Click2Whoosh", id: "main") {
-            ContentView().environmentObject(bridge)
+            ContentView().environmentObject(bridge).environmentObject(bridge.server)
         }
         .windowResizability(.contentSize)
 
         MenuBarExtra {
-            Text(bridge.state.text)
+            MenuContent().environmentObject(bridge).environmentObject(bridge.server)
             Button("Settings…") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
             Divider()
             Button("Quit Click2Whoosh") { NSApp.terminate(nil) }.keyboardShortcut("q")
         } label: {
-            Image(systemName: bridge.state == .active ? "bicycle.circle.fill" : "bicycle.circle")
+            MenuBarLabel().environmentObject(bridge).environmentObject(bridge.server)
         }
+    }
+}
+
+/// Filled icon only when the whole bridge works: puck connected and MyWhoosh connected.
+struct MenuBarLabel: View {
+    @EnvironmentObject var bridge: Bridge
+    @EnvironmentObject var server: OBCServer
+
+    var body: some View {
+        Image(nsImage: menuBarIcon(active: bridge.state == .active && server.appName != nil))
+    }
+}
+
+struct MenuContent: View {
+    @EnvironmentObject var bridge: Bridge
+    @EnvironmentObject var server: OBCServer
+
+    var body: some View {
+        Text(bridge.state.text)
+        Text(appText(server.appName))
     }
 }
