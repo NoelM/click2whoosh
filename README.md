@@ -29,3 +29,11 @@ which is licensed for **non-commercial use only**. Please respect that license.
 The MyWhoosh side follows the MIT-licensed
 [OpenBikeControl protocol](https://github.com/OpenBikeControl/openbikecontrol-protocol).
 Not affiliated with Zwift, MyWhoosh or OpenBikeControl.
+
+## Layout
+
+- `Sources/Buttons.swift`: puck buttons and the MyWhoosh actions
+- `Sources/ZwiftPuck.swift`: Bluetooth connection to the puck
+- `Sources/OBCServer.swift`: OpenBikeControl server MyWhoosh connects to
+- `Sources/Views.swift`, `Sources/App.swift`: settings window, menu bar item
+- `AppIcon.icon/`: Liquid Glass icon; `Assets/make_icon.swift` regenerates the bike layer

@@ -1,6 +1,6 @@
 // Renders the bike layer of AppIcon.icon (Icon Composer format): the bicycle SF Symbol,
 // white on transparent. macOS adds the orange fill and Liquid Glass from AppIcon.icon/icon.json.
-// Run: swift make_icon.swift
+// Run: swift AppIcon.icon/Assets/make_icon.swift (from anywhere)
 import AppKit
 
 let size = 1024
@@ -21,6 +21,5 @@ ctx.clip(to: rect, mask: cg) // symbol as a mask, painted white
 ctx.setFillColor(.white)
 ctx.fill(rect)
 
-let out = URL(fileURLWithPath: "AppIcon.icon/Assets/bike.png")
-try FileManager.default.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
+let out = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("bike.png")
 try rep.representation(using: .png, properties: [:])!.write(to: out)
